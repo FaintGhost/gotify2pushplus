@@ -1,0 +1,23 @@
+# Go
+*.so
+*.a
+*.o
+*.test
+*.out
+*.exe
+*.dll
+*.dylib
+
+# Go build cache
+/build/
+/dist/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+
+# Logs
+*.log

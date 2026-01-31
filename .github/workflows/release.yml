@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goversion: "1.25.1"
+            arch: amd64
+          - goversion: "1.25.1"
+            arch: arm64
+          - goversion: "1.25.1"
+            arch: arm-7
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build plugin
+        run: |
+          if [ "${{ matrix.arch }}" = "arm-7" ]; then
+            DOCKER_ARCH="arm-7"
+            OUTPUT_ARCH="arm-7"
+          else
+            DOCKER_ARCH="${{ matrix.arch }}"
+            OUTPUT_ARCH="${{ matrix.arch }}"
+          fi
+          docker run --rm -v "$PWD:/proj" -w /proj \
+            gotify/build:go${{ matrix.goversion }}-linux-${DOCKER_ARCH} \
+            go build -a -installsuffix cgo -ldflags "-w -s" -buildmode=plugin \
+            -o gotify2pushplus-linux-${OUTPUT_ARCH}.so
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gotify2pushplus-linux-${{ matrix.arch }}
+          path: gotify2pushplus-linux-${{ matrix.arch }}.so
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release files
+        run: |
+          mkdir -p release
+          find artifacts -name "*.so" -exec cp {} release/ \;
+          ls -la release/
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.so
+          generate_release_notes: true

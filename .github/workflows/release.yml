@@ -31,9 +31,9 @@ jobs:
             OUTPUT_ARCH="${{ matrix.arch }}"
           fi
           docker run --rm -v "$PWD:/proj" -w /proj \
-            gotify/build:go${{ matrix.goversion }}-linux-${DOCKER_ARCH} \
+            gotify/build:${{ matrix.goversion }}-linux-${DOCKER_ARCH} \
             go build -a -installsuffix cgo -ldflags "-w -s" -buildmode=plugin \
-            -o gotify2pushplus-linux-${OUTPUT_ARCH}.so
+            -o gotify2pushplus-linux-${OUTPUT_ARCH}.so /proj
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

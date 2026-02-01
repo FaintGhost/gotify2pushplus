@@ -2,6 +2,7 @@ package main
 
 import (
   "bytes"
+  "context"
   "encoding/json"
   "errors"
   "fmt"
@@ -11,6 +12,7 @@ import (
   "net/url"
   "strconv"
   "strings"
+  "sync"
   "time"
 
   "github.com/gin-gonic/gin"
@@ -19,16 +21,19 @@ import (
 )
 
 const (
-  defaultChannel = "wechat"
-  defaultEndpoint = "http://www.pushplus.plus/send"
-  defaultTimeoutSeconds = 10
-  defaultPollSeconds = 5
+  defaultChannel          = "wechat"
+  defaultEndpoint         = "http://www.pushplus.plus/send"
+  defaultTimeoutSeconds   = 10
+  defaultPollSeconds      = 5
   defaultReconnectSeconds = 5
-  defaultMessagesPath = "/message"
-  defaultStreamPath = "/stream"
-  defaultSinceParam = "since"
-  defaultLimit = 50
-  defaultAuthHeader = "X-Gotify-Key"
+  defaultMessagesPath     = "/message"
+  defaultStreamPath       = "/stream"
+  defaultSinceParam       = "since"
+  defaultLimit            = 50
+  defaultAuthHeader       = "X-Gotify-Key"
+  maxResponseBodySize     = 4096
+  wsReadDeadlineSeconds   = 60
+  wsPingPeriodSeconds     = 30
 )
 
 // GetGotifyPluginInfo returns gotify plugin info.
@@ -43,33 +48,41 @@ func GetGotifyPluginInfo() plugin.Info {
 }
 
 type Plugin struct {
-  config     *Config
-  basePath   string
-  httpClient *http.Client
+  basePath       string
+  httpClient     *http.Client
   storageHandler plugin.StorageHandler
-  stopCh     chan struct{}
+
+  mu       sync.RWMutex
+  config   *Config
+  stopCh   chan struct{}
+  stopOnce sync.Once
+  running  bool
 }
 
 type Config struct {
-  Token          string `yaml:"token"`
-  Channel        string `yaml:"channel"`
-  Endpoint       string `yaml:"endpoint"`
-  TimeoutSeconds int    `yaml:"timeoutSeconds"`
-  GotifyBaseURL  string `yaml:"gotifyBaseURL"`
-  ClientToken    string `yaml:"clientToken"`
-  UseWebSocket   bool   `yaml:"useWebSocket"`
+  Token            string `yaml:"token"`
+  Channel          string `yaml:"channel"`
+  Endpoint         string `yaml:"endpoint"`
+  TimeoutSeconds   int    `yaml:"timeoutSeconds"`
+  GotifyBaseURL    string `yaml:"gotifyBaseURL"`
+  ClientToken      string `yaml:"clientToken"`
+  UseWebSocket     bool   `yaml:"useWebSocket"`
+  PollSeconds      int    `yaml:"pollSeconds"`
+  ReconnectSeconds int    `yaml:"reconnectSeconds"`
 }
 
 // DefaultConfig implements plugin.Configurer.
 func (p *Plugin) DefaultConfig() interface{} {
   return &Config{
-    Token:          "",
-    Channel:        defaultChannel,
-    Endpoint:       defaultEndpoint,
-    TimeoutSeconds: defaultTimeoutSeconds,
-    GotifyBaseURL:  "",
-    ClientToken:    "",
-    UseWebSocket:   true,
+    Token:            "",
+    Channel:          defaultChannel,
+    Endpoint:         defaultEndpoint,
+    TimeoutSeconds:   defaultTimeoutSeconds,
+    GotifyBaseURL:    "",
+    ClientToken:      "",
+    UseWebSocket:     true,
+    PollSeconds:      defaultPollSeconds,
+    ReconnectSeconds: defaultReconnectSeconds,
   }
 }
 
@@ -88,23 +101,46 @@ func (p *Plugin) ValidateAndSetConfig(c interface{}) error {
   if cfg.Channel == "" {
     cfg.Channel = defaultChannel
   }
+  if cfg.PollSeconds <= 0 {
+    cfg.PollSeconds = defaultPollSeconds
+  }
+  if cfg.ReconnectSeconds <= 0 {
+    cfg.ReconnectSeconds = defaultReconnectSeconds
+  }
+  if cfg.GotifyBaseURL != "" {
+    if _, err := url.ParseRequestURI(cfg.GotifyBaseURL); err != nil {
+      return fmt.Errorf("invalid gotifyBaseURL: %w", err)
+    }
+  }
+
+  p.mu.Lock()
   p.config = cfg
   p.httpClient = &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second}
+  p.mu.Unlock()
   return nil
 }
 
 // Enable implements plugin.Plugin.
 func (p *Plugin) Enable() error {
+  p.mu.Lock()
+  defer p.mu.Unlock()
+
   if p.httpClient == nil {
     p.httpClient = &http.Client{Timeout: time.Duration(defaultTimeoutSeconds) * time.Second}
   }
   if p.config == nil {
     p.config = p.DefaultConfig().(*Config)
   }
-  if p.stopCh != nil {
+
+  // 安全关闭之前的 goroutine
+  if p.running && p.stopCh != nil {
     close(p.stopCh)
   }
+
   p.stopCh = make(chan struct{})
+  p.stopOnce = sync.Once{}
+  p.running = true
+
   if p.config.UseWebSocket {
     go p.streamMessages()
   } else {
@@ -115,9 +151,14 @@ func (p *Plugin) Enable() error {
 
 // Disable implements plugin.Plugin.
 func (p *Plugin) Disable() error {
-  if p.stopCh != nil {
-    close(p.stopCh)
-    p.stopCh = nil
+  p.mu.Lock()
+  defer p.mu.Unlock()
+
+  if p.running && p.stopCh != nil {
+    p.stopOnce.Do(func() {
+      close(p.stopCh)
+    })
+    p.running = false
   }
   return nil
 }
@@ -142,7 +183,18 @@ func (p *Plugin) RegisterWebhook(basePath string, mux *gin.RouterGroup) {
       return
     }
 
-    if err := p.forwardToPushplus(req); err != nil {
+    // 填充默认值以通过 forwardToPushplus 校验
+    if req.Title == "" {
+      req.Title = "Notification"
+    }
+    if req.Content == "" {
+      req.Content = req.Title
+    }
+
+    ctx, cancel := context.WithTimeout(c.Request.Context(), time.Duration(defaultTimeoutSeconds)*time.Second)
+    defer cancel()
+
+    if err := p.forwardToPushplus(ctx, req); err != nil {
       c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
       return
     }
@@ -197,8 +249,21 @@ type gotifyMessagePage struct {
   Messages []gotifyMessage `json:"messages"`
 }
 
-func (p *Plugin) forwardToPushplus(req ForwardRequest) error {
-  if p.config == nil {
+func (p *Plugin) getConfig() *Config {
+  p.mu.RLock()
+  defer p.mu.RUnlock()
+  return p.config
+}
+
+func (p *Plugin) getHTTPClient() *http.Client {
+  p.mu.RLock()
+  defer p.mu.RUnlock()
+  return p.httpClient
+}
+
+func (p *Plugin) forwardToPushplus(ctx context.Context, req ForwardRequest) error {
+  cfg := p.getConfig()
+  if cfg == nil {
     return errors.New("config not initialized")
   }
 
@@ -206,7 +271,7 @@ func (p *Plugin) forwardToPushplus(req ForwardRequest) error {
     return errors.New("title and content are required")
   }
 
-  token := p.config.Token
+  token := cfg.Token
   if req.Token != "" {
     token = req.Token
   }
@@ -214,7 +279,7 @@ func (p *Plugin) forwardToPushplus(req ForwardRequest) error {
     return errors.New("token is required")
   }
 
-  channel := p.config.Channel
+  channel := cfg.Channel
   if req.Channel != "" {
     channel = req.Channel
   }
@@ -234,20 +299,25 @@ func (p *Plugin) forwardToPushplus(req ForwardRequest) error {
     return err
   }
 
-  httpReq, err := http.NewRequest(http.MethodPost, p.config.Endpoint, bytes.NewReader(body))
+  httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.Endpoint, bytes.NewReader(body))
   if err != nil {
     return err
   }
   httpReq.Header.Set("Content-Type", "application/json")
 
-  resp, err := p.httpClient.Do(httpReq)
+  client := p.getHTTPClient()
+  if client == nil {
+    return errors.New("http client not initialized")
+  }
+
+  resp, err := client.Do(httpReq)
   if err != nil {
     return err
   }
   defer resp.Body.Close()
 
   if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-    respBody, _ := io.ReadAll(resp.Body)
+    respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize))
     return fmt.Errorf("pushplus http %d: %s", resp.StatusCode, string(respBody))
   }
 
@@ -255,7 +325,13 @@ func (p *Plugin) forwardToPushplus(req ForwardRequest) error {
 }
 
 func (p *Plugin) pollMessages() {
-  ticker := time.NewTicker(time.Duration(defaultPollSeconds) * time.Second)
+  cfg := p.getConfig()
+  pollInterval := defaultPollSeconds
+  if cfg != nil && cfg.PollSeconds > 0 {
+    pollInterval = cfg.PollSeconds
+  }
+
+  ticker := time.NewTicker(time.Duration(pollInterval) * time.Second)
   defer ticker.Stop()
 
   lastID := p.loadLastID()
@@ -265,7 +341,10 @@ func (p *Plugin) pollMessages() {
     case <-p.stopCh:
       return
     case <-ticker.C:
-      newLastID, err := p.fetchAndForward(lastID)
+      ctx, cancel := context.WithTimeout(context.Background(), time.Duration(defaultTimeoutSeconds)*time.Second)
+      newLastID, err := p.fetchAndForward(ctx, lastID)
+      cancel()
+
       if err != nil {
         log.Printf("poll error: %v", err)
         continue
@@ -278,15 +357,16 @@ func (p *Plugin) pollMessages() {
   }
 }
 
-func (p *Plugin) fetchAndForward(lastID int) (int, error) {
-  if p.config == nil {
+func (p *Plugin) fetchAndForward(ctx context.Context, lastID int) (int, error) {
+  cfg := p.getConfig()
+  if cfg == nil {
     return lastID, errors.New("config not initialized")
   }
   if !p.hasGotifyConfig() {
     return lastID, errors.New("gotify config not ready")
   }
 
-  base, err := url.Parse(p.config.GotifyBaseURL)
+  base, err := url.Parse(cfg.GotifyBaseURL)
   if err != nil {
     return lastID, err
   }
@@ -297,20 +377,25 @@ func (p *Plugin) fetchAndForward(lastID int) (int, error) {
   q.Set("limit", strconv.Itoa(defaultLimit))
   base.RawQuery = q.Encode()
 
-  req, err := http.NewRequest(http.MethodGet, base.String(), nil)
+  req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
   if err != nil {
     return lastID, err
   }
-  req.Header.Set(defaultAuthHeader, p.config.ClientToken)
+  req.Header.Set(defaultAuthHeader, cfg.ClientToken)
 
-  resp, err := p.httpClient.Do(req)
+  client := p.getHTTPClient()
+  if client == nil {
+    return lastID, errors.New("http client not initialized")
+  }
+
+  resp, err := client.Do(req)
   if err != nil {
     return lastID, err
   }
   defer resp.Body.Close()
 
   if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-    respBody, _ := io.ReadAll(resp.Body)
+    respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize))
     return lastID, fmt.Errorf("gotify http %d: %s", resp.StatusCode, string(respBody))
   }
 
@@ -328,7 +413,7 @@ func (p *Plugin) fetchAndForward(lastID int) (int, error) {
     if title == "" {
       title = "Gotify"
     }
-    if err := p.forwardToPushplus(ForwardRequest{
+    if err := p.forwardToPushplus(ctx, ForwardRequest{
       Title:   title,
       Content: m.Message,
     }); err != nil {
@@ -349,6 +434,7 @@ func (p *Plugin) loadLastID() int {
   }
   var st storedState
   if err := json.Unmarshal(data, &st); err != nil {
+    log.Printf("failed to unmarshal stored state: %v", err)
     return 0
   }
   return st.LastID
@@ -360,13 +446,17 @@ func (p *Plugin) saveLastID(id int) {
   }
   data, err := json.Marshal(storedState{LastID: id})
   if err != nil {
+    log.Printf("failed to marshal state: %v", err)
     return
   }
-  _ = p.storageHandler.Save(data)
+  if err := p.storageHandler.Save(data); err != nil {
+    log.Printf("failed to save state: %v", err)
+  }
 }
 
 func (p *Plugin) streamMessages() {
   lastID := p.loadLastID()
+
   for {
     select {
     case <-p.stopCh:
@@ -387,8 +477,9 @@ func (p *Plugin) streamMessages() {
       continue
     }
 
+    cfg := p.getConfig()
     header := http.Header{}
-    header.Set(defaultAuthHeader, p.config.ClientToken)
+    header.Set(defaultAuthHeader, cfg.ClientToken)
 
     conn, _, err := websocket.DefaultDialer.Dial(wsURL, header)
     if err != nil {
@@ -397,48 +488,101 @@ func (p *Plugin) streamMessages() {
       continue
     }
 
-    for {
-      select {
-      case <-p.stopCh:
-        _ = conn.Close()
+    // 设置 pong handler
+    conn.SetPongHandler(func(string) error {
+      return conn.SetReadDeadline(time.Now().Add(wsReadDeadlineSeconds * time.Second))
+    })
+
+    // 启动 ping goroutine
+    pingDone := make(chan struct{})
+    go p.pingLoop(conn, pingDone)
+
+    lastID = p.readMessages(conn, lastID)
+
+    close(pingDone)
+    _ = conn.Close()
+
+    select {
+    case <-p.stopCh:
+      return
+    default:
+      p.sleepReconnect()
+    }
+  }
+}
+
+func (p *Plugin) pingLoop(conn *websocket.Conn, done chan struct{}) {
+  ticker := time.NewTicker(wsPingPeriodSeconds * time.Second)
+  defer ticker.Stop()
+
+  for {
+    select {
+    case <-done:
+      return
+    case <-p.stopCh:
+      return
+    case <-ticker.C:
+      if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
+        log.Printf("ping error: %v", err)
         return
-      default:
       }
+    }
+  }
+}
 
-      var msg gotifyMessage
-      if err := conn.ReadJSON(&msg); err != nil {
-        _ = conn.Close()
-        log.Printf("stream read error: %v", err)
-        break
-      }
-
-      if msg.ID <= lastID {
-        continue
-      }
-
-      title := msg.Title
-      if title == "" {
-        title = "Gotify"
-      }
-
-      if err := p.forwardToPushplus(ForwardRequest{
-        Title:   title,
-        Content: msg.Message,
-      }); err != nil {
-        log.Printf("forward error (id=%d): %v", msg.ID, err)
-        continue
-      }
-
-      lastID = msg.ID
-      p.saveLastID(lastID)
+func (p *Plugin) readMessages(conn *websocket.Conn, lastID int) int {
+  for {
+    select {
+    case <-p.stopCh:
+      return lastID
+    default:
     }
 
-    p.sleepReconnect()
+    // 设置读取超时，允许定期检查 stopCh
+    _ = conn.SetReadDeadline(time.Now().Add(wsReadDeadlineSeconds * time.Second))
+
+    var msg gotifyMessage
+    if err := conn.ReadJSON(&msg); err != nil {
+      if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+        log.Printf("websocket closed normally")
+      } else if !errors.Is(err, context.DeadlineExceeded) {
+        log.Printf("stream read error: %v", err)
+      }
+      return lastID
+    }
+
+    if msg.ID <= lastID {
+      continue
+    }
+
+    title := msg.Title
+    if title == "" {
+      title = "Gotify"
+    }
+
+    ctx, cancel := context.WithTimeout(context.Background(), time.Duration(defaultTimeoutSeconds)*time.Second)
+    if err := p.forwardToPushplus(ctx, ForwardRequest{
+      Title:   title,
+      Content: msg.Message,
+    }); err != nil {
+      log.Printf("forward error (id=%d): %v", msg.ID, err)
+      cancel()
+      continue
+    }
+    cancel()
+
+    lastID = msg.ID
+    p.saveLastID(lastID)
   }
 }
 
 func (p *Plugin) buildStreamURL() (string, error) {
-  base, err := url.Parse(p.config.GotifyBaseURL)
+  cfg := p.getConfig()
+  if cfg == nil {
+    return "", errors.New("config not initialized")
+  }
+
+  base, err := url.Parse(cfg.GotifyBaseURL)
   if err != nil {
     return "", err
   }
@@ -456,23 +600,28 @@ func (p *Plugin) buildStreamURL() (string, error) {
 }
 
 func (p *Plugin) sleepReconnect() {
+  cfg := p.getConfig()
+  reconnectSeconds := defaultReconnectSeconds
+  if cfg != nil && cfg.ReconnectSeconds > 0 {
+    reconnectSeconds = cfg.ReconnectSeconds
+  }
+
   select {
   case <-p.stopCh:
     return
-  case <-time.After(time.Duration(defaultReconnectSeconds) * time.Second):
+  case <-time.After(time.Duration(reconnectSeconds) * time.Second):
   }
 }
 
 func (p *Plugin) hasGotifyConfig() bool {
-  if p.config == nil {
+  cfg := p.getConfig()
+  if cfg == nil {
     return false
   }
-  if p.config.GotifyBaseURL == "" || p.config.ClientToken == "" {
+  if cfg.GotifyBaseURL == "" || cfg.ClientToken == "" {
     return false
   }
-  if _, err := url.ParseRequestURI(p.config.GotifyBaseURL); err != nil {
-    return false
-  }
+  // URL 已在 ValidateAndSetConfig 中验证，无需重复解析
   return true
 }
 

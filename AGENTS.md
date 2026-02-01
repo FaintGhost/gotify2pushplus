@@ -13,16 +13,24 @@ gotify2pushplus is a Gotify plugin that forwards messages to pushplus platform f
 ## Architecture
 
 - `main.go`: Single-file plugin implementation
-  - `Plugin` struct: Main plugin instance
+  - `Plugin` struct: Main plugin instance with thread-safe access via `sync.RWMutex`
   - `Config` struct: User configuration with yaml tags
-  - WebSocket streaming (primary) and HTTP polling (fallback) for message retrieval
+  - WebSocket streaming (primary) with ping/pong heartbeat and HTTP polling (fallback) for message retrieval
   - Webhook endpoint for external integrations
+  - Context-based request cancellation support
+
+## Concurrency Model
+
+- `sync.RWMutex` protects `config` and `httpClient` access
+- `sync.Once` ensures safe channel closure in `Disable()`
+- `running` flag tracks goroutine lifecycle
+- WebSocket uses read deadlines for graceful shutdown
 
 ## Key Interfaces
 
 Implements Gotify plugin interfaces:
 - `plugin.Plugin`: Enable/Disable lifecycle
-- `plugin.Configurer`: Configuration management
+- `plugin.Configurer`: Configuration management with URL validation
 - `plugin.Displayer`: UI instructions
 - `plugin.Webhooker`: Custom HTTP endpoints
 - `plugin.Storager`: Persistent state (last message ID)
